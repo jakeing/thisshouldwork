@@ -52,11 +52,16 @@ def get_database_uri():
             pymysql.install_as_MySQLdb()
             return 'mysql+pymysql://troycbearden16:YOUR_PASSWORD@troycbearden16.mysql.pythonanywhere-services.com/troycbearden16$rmjworkorders?charset=utf8mb4'
     
-    # Local development - use SQLite
+    # Development environment - use local MySQL
     else:
-        db_file = 'workorders_local.db'
-        print(f"💻 Running locally - Using SQLite ({db_file})")
-        return f'sqlite:///{db_file}'
+        print("💻 Running in DEVELOPMENT - Using Local MySQL")
+        import pymysql
+        pymysql.install_as_MySQLdb()
+        # Use environment variable or default to localhost
+        return os.environ.get(
+            'DEV_DATABASE_URL',
+            'mysql+pymysql://root:Waterpolo2021!@localhost/rmjworkorders_dev?charset=utf8mb4'
+        )
 
 # Set the database URI based on environment
 app.config['SQLALCHEMY_DATABASE_URI'] = get_database_uri()
@@ -270,7 +275,39 @@ class WorkOrder(db.Model):
     classification = db.Column(db.String(50), default='Billable')
     approved_for_work = db.Column(db.Boolean, default=False, nullable=False)
     
-    # Relationships
+    # NEW FIELDS - Work Authorization
+    wo_received_date = db.Column(db.Date, nullable=True)
+    work_released = db.Column(db.Boolean, default=False)
+    estimate_needed = db.Column(db.Boolean, default=False)
+    estimate_amount = db.Column(db.Float, nullable=True)
+    estimate_submitted_date = db.Column(db.Date, nullable=True)
+    estimate_approved = db.Column(db.Boolean, default=False)
+    
+    # NEW FIELDS - Purchase Order
+    pur_received_date = db.Column(db.Date, nullable=True)
+    pur_number = db.Column(db.String(50), nullable=True)
+    
+    # NEW FIELDS - Reporting
+    report_needed = db.Column(db.Boolean, default=False)
+    report_review_by_beverly = db.Column(db.String(50), nullable=True)  # Status: Pending, Approved, Needs Changes
+    report_review_needed = db.Column(db.Boolean, default=False)
+    report_approved_date = db.Column(db.Date, nullable=True)
+    
+    # NEW FIELDS - Billing & Completion
+    completion_notice_email_date = db.Column(db.Date, nullable=True)
+    ready_to_bill = db.Column(db.Boolean, default=False)
+    check_for_ot = db.Column(db.Boolean, default=False)
+    time_adjustments = db.Column(db.Text, nullable=True)
+    
+    # NEW FIELDS - Change Orders (tracking dates)
+    change_order_date = db.Column(db.Date, nullable=True)
+    co_submitted_date = db.Column(db.Date, nullable=True)
+    co_approval_received_date = db.Column(db.Date, nullable=True)
+    
+    # NEW FIELDS - Final Tracking
+    notes = db.Column(db.Text, nullable=True)
+    
+    # Relationships (existing)
     time_entries = db.relationship('TimeEntry', backref='work_order', lazy=True, cascade="all, delete")
     documents = db.relationship('WorkOrderDocument', backref='work_order', lazy=True, cascade="all, delete")
 
@@ -303,18 +340,76 @@ class WorkOrder(db.Model):
             if "report" in doc.original_filename.lower() and doc.is_approved:
                 return True
         return False
+    
+    @property
+    def original_hours_logged(self):
+        """Calculate hours logged directly to work order (not change orders)"""
+        return sum(entry.hours_worked for entry in self.time_entries if entry.change_order_id is None)
 
+    @property
+    def change_order_hours_logged(self):
+        """Calculate total hours logged to all change orders"""
+        total = 0
+        for co in self.change_orders:
+            total += co.hours_logged
+        return total
+
+    @property
+    def total_hours_with_change_orders(self):
+        """Calculate total hours including change orders"""
+        return self.original_hours_logged + self.change_order_hours_logged
+
+    @property
+    def total_estimated_with_change_orders(self):
+        """Calculate total estimated hours including change orders"""
+        original = float(self.estimated_hours) if self.estimated_hours else 0.0
+        co_total = sum(float(co.estimated_hours) if co.estimated_hours else 0.0 for co in self.change_orders)
+        return original + co_total
+
+class ChangeOrder(db.Model):
+    """Change orders for work orders - tracks scope changes and additional work"""
+    id = db.Column(db.Integer, primary_key=True)
+    work_order_id = db.Column(db.Integer, db.ForeignKey('work_order.id'), nullable=False)
+    change_order_number = db.Column(db.String(50), nullable=False)  # e.g., "CO-001", "CO-002"
+    description = db.Column(db.String(200), nullable=False)
+    estimated_hours = db.Column(db.Float, nullable=True, default=0)
+    status = db.Column(db.String(50), default='Open')  # Open, Approved, Closed
+    created_date = db.Column(db.Date, default=datetime.utcnow)
+    approved_date = db.Column(db.Date, nullable=True)
+    notes = db.Column(db.Text, nullable=True)
+    
+    # Relationships
+    work_order = db.relationship('WorkOrder', backref='change_orders')
+    time_entries = db.relationship('TimeEntry', backref='change_order', lazy=True)
+    
+    @property
+    def hours_logged(self):
+        """Calculate total hours logged for this change order"""
+        return sum(entry.hours_worked for entry in self.time_entries)
+    
+    @property
+    def hours_remaining(self):
+        """Calculate remaining hours based on estimate"""
+        try:
+            estimated = float(self.estimated_hours)
+        except (TypeError, ValueError):
+            estimated = 0.0
+        return estimated - self.hours_logged
 
 class TimeEntry(db.Model):
     """Time tracking entries for work orders"""
     id = db.Column(db.Integer, primary_key=True)
     work_order_id = db.Column(db.Integer, db.ForeignKey('work_order.id'), nullable=False)
+    change_order_id = db.Column(db.Integer, db.ForeignKey('change_order.id'), nullable=True)
     task_id = db.Column(db.Integer, db.ForeignKey('project_task.id', name='fk_time_entry_task'), nullable=True)
     engineer = db.Column(db.String(50), nullable=False)
     work_date = db.Column(db.Date, nullable=False)
     time_in = db.Column(db.Time, nullable=False)
     time_out = db.Column(db.Time, nullable=False)
     hours_worked = db.Column(db.Float, nullable=False)
+    lunch_deduction = db.Column(db.Float, default=0)
+    lunch_start = db.Column(db.Time, nullable=True)
+    lunch_end = db.Column(db.Time, nullable=True)
     description = db.Column(db.String(200))
     timestamp = db.Column(db.DateTime, default=datetime.utcnow)
     entered_on_jl = db.Column(db.Boolean, default=False)
@@ -532,6 +627,151 @@ def db_status():
         return jsonify(status)
     except Exception as e:
         return jsonify({'connected': False, 'error': str(e)}), 500
+    
+# =============================================================================
+# LUNCH CALCULATION FUNCTIONS
+# =============================================================================
+def calculate_lunch_overlap(work_date, time_in, time_out, lunch_start, lunch_end):
+    """Calculate overlap between work time and lunch time"""
+    if not lunch_start or not lunch_end:
+        return 0.0
+    
+    # Convert times to datetime for calculation
+    work_start = datetime.combine(work_date, time_in)
+    work_end = datetime.combine(work_date, time_out)
+    lunch_start_dt = datetime.combine(work_date, lunch_start)
+    lunch_end_dt = datetime.combine(work_date, lunch_end)
+    
+    # Handle overnight shifts
+    if work_end < work_start:
+        work_end += timedelta(days=1)
+    if lunch_end_dt < lunch_start_dt:
+        lunch_end_dt += timedelta(days=1)
+    
+    # Calculate overlap
+    overlap_start = max(work_start, lunch_start_dt)
+    overlap_end = min(work_end, lunch_end_dt)
+    
+    if overlap_end <= overlap_start:
+        return 0.0
+    
+    overlap_duration = (overlap_end - overlap_start).total_seconds() / 3600
+    return overlap_duration
+
+
+def calculate_cross_entry_lunch(work_order_id, engineer, work_date, time_in, time_out, exclude_entry_id=None):
+    """Check if other time entries on the same day (ANY work order) have lunch that overlaps with this work time"""
+    # Get all entries for this engineer on this date (across all work orders)
+    query = TimeEntry.query.filter(
+        TimeEntry.engineer == engineer,
+        TimeEntry.work_date == work_date
+    )
+    
+    if exclude_entry_id:
+        query = query.filter(TimeEntry.id != exclude_entry_id)
+    
+    other_entries = query.all()
+    
+    total_lunch_overlap = 0.0
+    
+    # Check each other entry's lunch time for overlap with this work time
+    for entry in other_entries:
+        if entry.lunch_start and entry.lunch_end:
+            overlap = calculate_lunch_overlap(work_date, time_in, time_out, entry.lunch_start, entry.lunch_end)
+            total_lunch_overlap += overlap
+    
+    return total_lunch_overlap
+
+
+def validate_lunch_duration(lunch_start, lunch_end):
+    """Validate that lunch duration is at least 30 minutes"""
+    if not lunch_start or not lunch_end:
+        return {'valid': True}
+    
+    # Convert to datetime for calculation
+    today = datetime.today().date()
+    lunch_start_dt = datetime.combine(today, lunch_start)
+    lunch_end_dt = datetime.combine(today, lunch_end)
+    
+    # Handle lunch crossing midnight
+    if lunch_end_dt < lunch_start_dt:
+        lunch_end_dt += timedelta(days=1)
+    
+    duration_minutes = (lunch_end_dt - lunch_start_dt).total_seconds() / 60
+    
+    if duration_minutes < 30:
+        return {
+            'valid': False,
+            'message': 'Lunch break must be at least 30 minutes long.'
+        }
+    
+    return {'valid': True}
+
+
+def validate_lunch_timing(time_in, lunch_end):
+    """Validate that lunch ends within 6 hours of start time"""
+    if not time_in or not lunch_end:
+        return {'valid': True}
+    
+    today = datetime.today().date()
+    start_dt = datetime.combine(today, time_in)
+    lunch_end_dt = datetime.combine(today, lunch_end)
+    
+    # Handle overnight
+    if lunch_end_dt < start_dt:
+        lunch_end_dt += timedelta(days=1)
+    
+    hours_diff = (lunch_end_dt - start_dt).total_seconds() / 3600
+    
+    if hours_diff > 6:
+        return {
+            'valid': False,
+            'message': 'Lunch must end within 6 hours of your start time.'
+        }
+    
+    return {'valid': True}
+
+
+def validate_lunch_requirements(engineer, work_date, time_in, time_out, had_lunch, lunch_start, lunch_end):
+    """Validate lunch requirements based on total daily hours"""
+    # Calculate total hours for this entry
+    entry_hours = calculate_hours(work_date, time_in, time_out)
+    
+    # Get all other entries for this engineer on this date (across all work orders)
+    other_entries = TimeEntry.query.filter(
+        TimeEntry.engineer == engineer,
+        TimeEntry.work_date == work_date
+    ).all()
+    
+    # Calculate total hours for the day
+    daily_hours = entry_hours + sum(e.hours_worked for e in other_entries)
+    
+    # If total hours > 6, lunch is required
+    if daily_hours > 6:
+        if not had_lunch:
+            # Check if any other entry has lunch
+            has_lunch_in_other_entries = any(e.lunch_start and e.lunch_end for e in other_entries)
+            
+            if not has_lunch_in_other_entries:
+                return {
+                    'valid': False,
+                    'message': 'You are working more than 6 hours today. A lunch break is required between 10:00 AM and 2:00 PM.'
+                }
+        elif lunch_start and lunch_end:
+            # Validate lunch is between 10 AM and 2 PM
+            lunch_start_time = datetime.strptime(str(lunch_start), '%H:%M:%S').time() if isinstance(lunch_start, str) else lunch_start
+            lunch_end_time = datetime.strptime(str(lunch_end), '%H:%M:%S').time() if isinstance(lunch_end, str) else lunch_end
+            
+            ten_am = time_class(10, 0)
+            two_pm = time_class(14, 0)
+            
+            if lunch_start_time < ten_am or lunch_end_time > two_pm:
+                return {
+                    'valid': False,
+                    'message': 'When working more than 6 hours, lunch must be taken between 10:00 AM and 2:00 PM.'
+                }
+    
+    return {'valid': True}
 
 def populate_user_full_names():
     """Populate full_name for existing users based on mapping"""
@@ -590,6 +830,104 @@ def calculate_hours(date_obj, time_in, time_out):
         dt_time_out += timedelta(days=1)
     return (dt_time_out - dt_time_in).total_seconds() / 3600.0
 
+def validate_lunch_break(engineer, work_date, time_in, time_out, had_lunch, work_order_id=None):
+    """
+    Validate lunch break requirements.
+    Returns (is_valid, error_message)
+    
+    Rules:
+    - Lunch must be 30 minutes
+    - Lunch must be within first 6.5 hours of work that day
+    - Accounts for time across all work orders for that day
+    - Lunch subtracts from time entries if overlapping, or fits in gaps
+    """
+    if not had_lunch:
+        return True, None
+    
+    # Get all time entries for this engineer on this date (excluding current if editing)
+    query = TimeEntry.query.filter_by(engineer=engineer, work_date=work_date)
+    if work_order_id:
+        # When validating for a new entry, exclude nothing
+        existing_entries = query.all()
+    else:
+        existing_entries = query.all()
+    
+    # Build list of all time blocks for the day
+    time_blocks = []
+    for entry in existing_entries:
+        time_blocks.append((entry.time_in, entry.time_out))
+    
+    # Add the current entry being validated
+    time_blocks.append((time_in, time_out))
+    
+    # Sort by start time
+    time_blocks.sort(key=lambda x: x[0])
+    
+    if not time_blocks:
+        return False, "No time entries found for validation"
+    
+    # Find the earliest start time (work day begins)
+    work_day_start = min(block[0] for block in time_blocks)
+    
+    # Calculate total worked time and find gaps
+    total_seconds_worked = 0
+    merged_blocks = []
+    
+    for start, end in time_blocks:
+        # Convert to datetime for calculations
+        start_dt = datetime.combine(work_date, start)
+        end_dt = datetime.combine(work_date, end)
+        
+        # Handle overnight shifts
+        if end_dt < start_dt:
+            end_dt += timedelta(days=1)
+        
+        # Merge overlapping blocks
+        if merged_blocks and start_dt <= merged_blocks[-1][1]:
+            # Overlapping - extend the last block
+            merged_blocks[-1] = (merged_blocks[-1][0], max(merged_blocks[-1][1], end_dt))
+        else:
+            # Non-overlapping - add new block
+            merged_blocks.append((start_dt, end_dt))
+    
+    # Calculate total worked seconds
+    for start_dt, end_dt in merged_blocks:
+        total_seconds_worked += (end_dt - start_dt).total_seconds()
+    
+    total_hours_worked = total_seconds_worked / 3600.0
+    
+    # Check if they've worked at least 6.5 hours total for the day
+    if total_hours_worked < 6.5:
+        return False, f"Lunch break requires at least 6.5 hours of work. You have logged {total_hours_worked:.2f} hours today across all work orders."
+    
+    # Check if lunch is within first 6.5 hours from work day start
+    work_day_start_dt = datetime.combine(work_date, work_day_start)
+    six_half_hours_later = work_day_start_dt + timedelta(hours=6.5)
+    
+    # Find the time at which 6.5 hours of work is completed
+    accumulated_work = timedelta(0)
+    six_half_hours_work_time = None
+    
+    for start_dt, end_dt in merged_blocks:
+        block_duration = end_dt - start_dt
+        if accumulated_work + block_duration >= timedelta(hours=6.5):
+            # The 6.5 hour mark is within this block
+            remaining = timedelta(hours=6.5) - accumulated_work
+            six_half_hours_work_time = start_dt + remaining
+            break
+        accumulated_work += block_duration
+    
+    if six_half_hours_work_time is None:
+        six_half_hours_work_time = merged_blocks[-1][1]
+    
+    # Check if current entry's start time is after the 6.5 hour mark
+    current_start_dt = datetime.combine(work_date, time_in)
+    
+    if current_start_dt > six_half_hours_work_time:
+        return False, f"Lunch must be taken within the first 6.5 hours of your work day. Your work day started at {work_day_start.strftime('%I:%M %p')} and you've already completed 6.5 hours of work by {six_half_hours_work_time.strftime('%I:%M %p')}."
+    
+    # Lunch is valid! It will be automatically accounted for by subtracting 0.5 hours
+    return True, None
 
 def get_week_dates(year, week):
     """Get the start and end dates for a week"""
@@ -1025,6 +1363,157 @@ def check_scheduled_date_reminders():
     for work_order in work_orders:
         send_scheduled_date_reminder(work_order)
 
+# =============================================================================
+# TIME ENTRY HELPER FUNCTIONS
+# =============================================================================
+def parse_date(date_str):
+    """Parse date string to date object"""
+    if not date_str:
+        return None
+    try:
+        return datetime.strptime(date_str, '%Y-%m-%d').date()
+    except ValueError:
+        return None
+
+
+def parse_time(time_str):
+    """Parse time string to time object"""
+    if not time_str:
+        return None
+    try:
+        return datetime.strptime(time_str, '%H:%M').time()
+    except ValueError:
+        return None
+
+
+def calculate_hours(work_date, time_in, time_out):
+    """Calculate hours worked between time_in and time_out"""
+    if not all([work_date, time_in, time_out]):
+        return 0.0
+    
+    # Convert to datetime objects for calculation
+    start = datetime.combine(work_date, time_in)
+    end = datetime.combine(work_date, time_out)
+    
+    # Handle overnight shifts
+    if end < start:
+        end += timedelta(days=1)
+    
+    # Calculate duration in hours
+    duration = (end - start).total_seconds() / 3600
+    return duration
+
+
+def check_time_overlap(work_order_id, engineer, work_date, time_in, time_out, exclude_entry_id=None):
+    """Check if a time entry overlaps with existing entries for the same engineer on the same date"""
+    # Get all entries for this engineer on this date (across ALL work orders)
+    query = TimeEntry.query.filter(
+        TimeEntry.engineer == engineer,
+        TimeEntry.work_date == work_date
+    )
+    
+    if exclude_entry_id:
+        query = query.filter(TimeEntry.id != exclude_entry_id)
+    
+    existing_entries = query.all()
+    
+    if not existing_entries:
+        return {'overlap': False}
+    
+    # Convert the new entry times to datetime for comparison
+    new_start = datetime.combine(work_date, time_in)
+    new_end = datetime.combine(work_date, time_out)
+    
+    # Handle overnight shift for new entry
+    if new_end < new_start:
+        new_end += timedelta(days=1)
+    
+    # Check each existing entry for overlap
+    for entry in existing_entries:
+        existing_start = datetime.combine(work_date, entry.time_in)
+        existing_end = datetime.combine(work_date, entry.time_out)
+        
+        # Handle overnight shift for existing entry
+        if existing_end < existing_start:
+            existing_end += timedelta(days=1)
+        
+        # Check for overlap: entries overlap if one starts before the other ends
+        if (new_start < existing_end and new_end > existing_start):
+            # Get work order info for the message
+            overlapping_wo = WorkOrder.query.get(entry.work_order_id)
+            wo_info = f"{overlapping_wo.rmj_job_number}" if overlapping_wo else "another work order"
+            
+            return {
+                'overlap': True,
+                'message': f"Time entry overlaps with existing entry on {wo_info} from {entry.time_in.strftime('%H:%M')} to {entry.time_out.strftime('%H:%M')}"
+            }
+    
+    return {'overlap': False}
+
+
+def get_engineer_name(username):
+    """Convert username to full engineer name"""
+    # Map of usernames to full names
+    engineer_map = {
+        'troycb': 'Troy Bearden',
+        'michaelk': 'Michael King',
+        'johnsmith': 'John Smith',
+        # Add more mappings as needed
+    }
+    
+    # Try to get from User model first
+    user = User.query.filter_by(username=username).first()
+    if user and user.full_name:
+        return user.full_name
+    
+    # Fallback to map
+    return engineer_map.get(username, username)
+
+
+def get_notification_setting(notification_type):
+    """Get a notification setting by type"""
+    try:
+        return NotificationSetting.query.filter_by(notification_type=notification_type).first()
+    except:
+        return None
+
+
+def send_hours_threshold_notification(work_order, hours_logged, estimated_hours, percentage):
+    """Send notification when hours threshold is reached"""
+    try:
+        setting = get_notification_setting('hours_threshold')
+        if not setting or not setting.enabled:
+            return
+        
+        # Get recipients
+        recipients = [r.email for r in setting.recipients if r.email]
+        if not recipients:
+            return
+        
+        # Include work order owner if option is set
+        if setting.options.get('include_work_order_owner', True) and work_order.owner:
+            owner_user = User.query.filter_by(username=work_order.owner).first()
+            if owner_user and hasattr(owner_user, 'email') and owner_user.email:
+                recipients.append(owner_user.email)
+        
+        # Send email
+        subject = f"Hours Threshold Alert: {work_order.rmj_job_number}"
+        body = f"""
+Work Order: {work_order.rmj_job_number}
+Description: {work_order.description}
+
+Hours Logged: {hours_logged:.1f}
+Estimated Hours: {estimated_hours:.1f}
+Percentage: {percentage:.1f}%
+
+{'⚠️ HOURS EXCEEDED' if percentage >= 100 else '⚠️ Approaching hour limit'}
+        """
+        
+        msg = Message(subject, recipients=recipients, body=body)
+        mail.send(msg)
+    except Exception as e:
+        print(f"Error sending hours threshold notification: {e}")
+
 @app.route('/admin/send_test_email', methods=['POST'])
 @login_required
 @admin_required
@@ -1114,22 +1603,29 @@ def verify_email_configuration():
 # AUTHENTICATION ROUTES
 # =============================================================================
 @app.route('/login', methods=['GET', 'POST'])
-@retry_db_connection(retries=3, delay=1)
 def login():
-    """User login page"""
-    error = None
     if request.method == 'POST':
-         username = request.form.get('username')
-         password = request.form.get('password')
-         user = User.query.filter_by(username=username).first()
-         if user and user.check_password(password):
-              session['user_id'] = user.id
-              session['user_role'] = user.role  # Store role in session
-              session['username'] = user.username  # Store username in session
-              return redirect(url_for('index'))
-         else:
-              error = "Invalid username or password"
-    return render_template('login.html', error=error)
+        print("LOGIN ATTEMPT")  # ADD THIS
+        username = request.form.get('username')
+        password = request.form.get('password')
+        
+        print(f"Username: {username}")  # ADD THIS
+        
+        user = User.query.filter_by(username=username).first()
+        
+        print(f"User found: {user}")  # ADD THIS
+        
+        if user and user.check_password(password):
+            print("PASSWORD MATCH!")  # ADD THIS
+            session['user_id'] = user.id
+            session['username'] = user.username
+            print(f"Session set: {session}")  # ADD THIS
+            return redirect(url_for('index'))
+        else:
+            print("PASSWORD FAIL!")  # ADD THIS
+            flash('Invalid credentials', 'danger')
+    
+    return render_template('login.html')
 
 
 @app.route('/logout')
@@ -1633,6 +2129,18 @@ def add_time_inline(work_order_id):
         else:
             engineer = ""
     
+    # Get change order if specified
+    change_order_id = request.form.get('change_order_id')
+    if change_order_id and change_order_id.strip():
+        change_order_id = int(change_order_id)
+        # Verify the change order belongs to this work order
+        change_order = ChangeOrder.query.get(change_order_id)
+        if not change_order or change_order.work_order_id != work_order_id:
+            flash("Invalid change order selected.", "danger")
+            return redirect(url_for('work_order_detail', work_order_id=work_order_id))
+    else:
+        change_order_id = None
+    
     work_date_str = request.form.get('work_date')
     time_in_str = request.form.get('time_in')
     time_out_str = request.form.get('time_out')
@@ -1647,27 +2155,80 @@ def add_time_inline(work_order_id):
     except Exception:
         return "Invalid date or time format", 400
 
+    # Check for time overlap
+    overlap_check = check_time_overlap(work_order_id, engineer, work_date, time_in, time_out)
+    if overlap_check['overlap']:
+        flash(overlap_check['message'], 'danger')
+        return redirect(url_for('work_order_detail', work_order_id=work_order_id))
+
     hours_worked = calculate_hours(work_date, time_in, time_out)
+
+    # Handle lunch deduction
+    had_lunch = request.form.get('had_lunch') == 'on'
+    lunch_start = None
+    lunch_end = None
+    lunch_deduction = 0.0
+
+    if had_lunch:
+        lunch_start_str = request.form.get('lunch_start')
+        lunch_end_str = request.form.get('lunch_end')
+        
+        if lunch_start_str and lunch_end_str:
+            lunch_start = parse_time(lunch_start_str)
+            lunch_end = parse_time(lunch_end_str)
+            
+            # Validate lunch duration (must be at least 30 minutes)
+            duration_validation = validate_lunch_duration(lunch_start, lunch_end)
+            if not duration_validation['valid']:
+                flash(duration_validation['message'], 'danger')
+                return redirect(url_for('work_order_detail', work_order_id=work_order_id))
+            
+            # Validate lunch timing (must be within 6 hours of start)
+            lunch_validation = validate_lunch_timing(time_in, lunch_end)
+            if not lunch_validation['valid']:
+                flash(lunch_validation['message'], 'danger')
+                return redirect(url_for('work_order_detail', work_order_id=work_order_id))
+
+    # Validate lunch requirements
+    lunch_req_validation = validate_lunch_requirements(engineer, work_date, time_in, time_out, had_lunch, lunch_start, lunch_end)
+    if not lunch_req_validation['valid']:
+        flash(lunch_req_validation['message'], 'warning')
+        return redirect(url_for('work_order_detail', work_order_id=work_order_id))
+
+    if had_lunch and lunch_start and lunch_end:
+        lunch_deduction = calculate_lunch_overlap(work_date, time_in, time_out, lunch_start, lunch_end)
+
+    # Also check if other entries on the same day have lunch that overlaps with this work time
+    cross_entry_lunch = calculate_cross_entry_lunch(work_order_id, engineer, work_date, time_in, time_out)
+    lunch_deduction += cross_entry_lunch
+
+    if lunch_deduction > 0:
+        hours_worked = max(0, hours_worked - lunch_deduction)
 
     new_entry = TimeEntry(
         work_order_id=work_order_id,
+        change_order_id=change_order_id,  # NEW: Link to change order if specified
         engineer=engineer,
         work_date=work_date,
         time_in=time_in,
         time_out=time_out,
         hours_worked=hours_worked,
+        lunch_deduction=lunch_deduction,
+        lunch_start=lunch_start,
+        lunch_end=lunch_end,
         description=description
     )
     db.session.add(new_entry)
-    db.session.commit()  # Commit to generate new_entry.id
+    db.session.commit()
 
-    # Log the creation of the time entry.
+    # Log the creation of the time entry
+    co_info = f" to Change Order {change_order.change_order_number}" if change_order_id else ""
     log_change(
         session.get('user_id'),
         "Created TimeEntry",
         "TimeEntry",
         new_entry.id,
-        f"Added time entry for engineer {engineer} with {hours_worked} hours on work order {work_order.rmj_job_number}"
+        f"Added time entry for engineer {engineer} with {hours_worked} hours on work order {work_order.rmj_job_number}{co_info}"
     )
     db.session.commit()
     
@@ -1681,7 +2242,6 @@ def add_time_inline(work_order_id):
         if setting:
             warning_threshold = setting.options.get('warning_threshold', 80)
             
-            # Check if we've just crossed a threshold
             if (percentage >= warning_threshold and (percentage - (hours_worked / work_order.estimated_hours * 100)) < warning_threshold) or \
                (percentage >= 100 and (percentage - (hours_worked / work_order.estimated_hours * 100)) < 100):
                 send_hours_threshold_notification(
@@ -1691,6 +2251,7 @@ def add_time_inline(work_order_id):
                     percentage
                 )
 
+    flash(f"Time entry added successfully{co_info}!", "success")
     return redirect(url_for('work_order_detail', work_order_id=work_order.id))
 
 
@@ -2000,78 +2561,332 @@ def add_time_adjustment(work_order_id):
     return redirect(url_for('work_order_detail', work_order_id=work_order.id))
 
 # =============================================================================
+# CHANGE ORDER ROUTES
+# =============================================================================
+@app.route('/workorder/<int:work_order_id>/change_order/new', methods=['GET', 'POST'])
+@login_required
+def new_change_order(work_order_id):
+    """Create a new change order for a work order"""
+    work_order = WorkOrder.query.get_or_404(work_order_id)
+    
+    if request.method == 'POST':
+        change_order_number = request.form.get('change_order_number')
+        description = request.form.get('description')
+        estimated_hours = request.form.get('estimated_hours')
+        notes = request.form.get('notes')
+        
+        # Validate required fields
+        if not change_order_number or not description:
+            flash("Change order number and description are required.", "danger")
+            return redirect(url_for('new_change_order', work_order_id=work_order_id))
+        
+        # Check if change order number already exists for this work order
+        existing = ChangeOrder.query.filter_by(
+            work_order_id=work_order_id,
+            change_order_number=change_order_number
+        ).first()
+        
+        if existing:
+            flash(f"Change order {change_order_number} already exists for this work order.", "danger")
+            return redirect(url_for('new_change_order', work_order_id=work_order_id))
+        
+        # Create new change order
+        new_co = ChangeOrder(
+            work_order_id=work_order_id,
+            change_order_number=change_order_number,
+            description=description,
+            estimated_hours=float(estimated_hours) if estimated_hours else 0.0,
+            notes=notes,
+            status='Open'
+        )
+        
+        db.session.add(new_co)
+        db.session.commit()
+        
+        # Log the creation
+        log_change(
+            session.get('user_id'),
+            "Created ChangeOrder",
+            "ChangeOrder",
+            new_co.id,
+            f"Created change order {change_order_number} for work order {work_order.rmj_job_number}"
+        )
+        db.session.commit()
+        
+        flash(f"Change order {change_order_number} created successfully!", "success")
+        return redirect(url_for('work_order_detail', work_order_id=work_order_id))
+    
+    # GET request - show form
+    return render_template('new_change_order.html', work_order=work_order)
+
+
+@app.route('/change_order/<int:change_order_id>/edit', methods=['GET', 'POST'])
+@login_required
+def edit_change_order(change_order_id):
+    """Edit an existing change order"""
+    change_order = ChangeOrder.query.get_or_404(change_order_id)
+    work_order = change_order.work_order
+    
+    if request.method == 'POST':
+        old_values = {
+            'change_order_number': change_order.change_order_number,
+            'description': change_order.description,
+            'estimated_hours': change_order.estimated_hours,
+            'status': change_order.status,
+            'notes': change_order.notes
+        }
+        
+        change_order.change_order_number = request.form.get('change_order_number')
+        change_order.description = request.form.get('description')
+        change_order.estimated_hours = float(request.form.get('estimated_hours', 0))
+        change_order.status = request.form.get('status', 'Open')
+        change_order.notes = request.form.get('notes')
+        
+        if change_order.status == 'Approved' and not change_order.approved_date:
+            change_order.approved_date = datetime.utcnow().date()
+        
+        db.session.commit()
+        
+        # Log the changes
+        changes = []
+        for field, old_value in old_values.items():
+            new_value = getattr(change_order, field)
+            if old_value != new_value:
+                changes.append(f"{field}: {old_value} → {new_value}")
+        
+        if changes:
+            log_change(
+                session.get('user_id'),
+                "Updated ChangeOrder",
+                "ChangeOrder",
+                change_order.id,
+                f"Updated change order {change_order.change_order_number}: {', '.join(changes)}"
+            )
+            db.session.commit()
+        
+        flash(f"Change order {change_order.change_order_number} updated successfully!", "success")
+        return redirect(url_for('work_order_detail', work_order_id=work_order.id))
+    
+    # GET request
+    return render_template('edit_change_order.html', change_order=change_order, work_order=work_order)
+
+
+@app.route('/change_order/<int:change_order_id>/delete', methods=['POST'])
+@login_required
+def delete_change_order(change_order_id):
+    """Delete a change order"""
+    change_order = ChangeOrder.query.get_or_404(change_order_id)
+    work_order_id = change_order.work_order_id
+    co_number = change_order.change_order_number
+    
+    # Check if there are time entries linked to this change order
+    if change_order.time_entries:
+        flash(f"Cannot delete change order {co_number} because it has {len(change_order.time_entries)} time entries linked to it. Please reassign or delete those entries first.", "danger")
+        return redirect(url_for('work_order_detail', work_order_id=work_order_id))
+    
+    # Log the deletion
+    log_change(
+        session.get('user_id'),
+        "Deleted ChangeOrder",
+        "ChangeOrder",
+        change_order.id,
+        f"Deleted change order {co_number}"
+    )
+    
+    db.session.delete(change_order)
+    db.session.commit()
+    
+    flash(f"Change order {co_number} deleted successfully!", "success")
+    return redirect(url_for('work_order_detail', work_order_id=work_order_id))
+
+# =============================================================================
 # TIMESHEET ROUTES
 # =============================================================================
 @app.route('/timesheet/new', methods=['GET', 'POST'])
 @login_required
 def new_timesheet():
-    """Create a new timesheet with multiple time entries"""
-    default_engineer = ""
-    current_user_id = None
-    if session.get('user_id'):
-        current_user = User.query.get(session.get('user_id'))
-        if current_user:
-            default_engineer = get_engineer_name(current_user.username)
-            current_user_id = current_user.id
-    
+    """Create new time entries via bulk timesheet form"""
     if request.method == 'POST':
-        entries_created = 0
+        entries_added = 0
+        errors = []
+        
+        # Process up to 5 entries
         for i in range(1, 6):
             work_order_id = request.form.get(f'work_order_id_{i}')
-            if work_order_id:
-                wo = WorkOrder.query.get(int(work_order_id))
-                if wo and wo.status in ["Closed", "Complete"]:
-                    continue
-
-                # Get the engineer from the dropdown (user_id) or fallback to text input
-                selected_user_id = request.form.get(f'engineer_user_{i}')
-                if selected_user_id:
-                    selected_user = User.query.get(int(selected_user_id))
-                    engineer = get_engineer_name(selected_user.username) if selected_user else default_engineer
-                else:
-                    engineer = request.form.get(f'engineer_{i}') or default_engineer
-                
+            
+            # Skip empty entries
+            if not work_order_id:
+                continue
+            
+            try:
+                # Get form data
+                engineer_user_id = request.form.get(f'engineer_user_{i}')
                 work_date_str = request.form.get(f'work_date_{i}')
                 time_in_str = request.form.get(f'time_in_{i}')
                 time_out_str = request.form.get(f'time_out_{i}')
-                description = request.form.get(f'description_{i}')
+                description = request.form.get(f'description_{i}', '')
+                change_order_id = request.form.get(f'change_order_id_{i}')
                 
-                try:
-                    work_date = parse_date(work_date_str)
-                    time_in = parse_time(time_in_str)
-                    time_out = parse_time(time_out_str)
-                    if not all([work_date, time_in, time_out]):
-                        continue
-                except Exception:
+                # Get lunch data
+                had_lunch = request.form.get(f'had_lunch_{i}') == 'on'
+                lunch_start_str = request.form.get(f'lunch_start_{i}')
+                lunch_end_str = request.form.get(f'lunch_end_{i}')
+                
+                # Validate required fields
+                if not all([engineer_user_id, work_date_str, time_in_str, time_out_str]):
+                    errors.append(f"Entry {i}: Missing required fields")
                     continue
-
+                
+                # Get engineer name
+                engineer_user = User.query.get(int(engineer_user_id))
+                engineer = get_engineer_name(engineer_user.username) if engineer_user else ""
+                
+                # Parse dates and times
+                work_date = parse_date(work_date_str)
+                time_in = parse_time(time_in_str)
+                time_out = parse_time(time_out_str)
+                
+                if not all([work_date, time_in, time_out]):
+                    errors.append(f"Entry {i}: Invalid date or time format")
+                    continue
+                
+                # Verify work order exists and is open
+                work_order = WorkOrder.query.get(int(work_order_id))
+                if not work_order:
+                    errors.append(f"Entry {i}: Work order not found")
+                    continue
+                
+                if work_order.status in ['Closed', 'Complete']:
+                    errors.append(f"Entry {i}: Cannot add time to {work_order.status} work order")
+                    continue
+                
+                # Check for time overlap
+                overlap_check = check_time_overlap(int(work_order_id), engineer, work_date, time_in, time_out)
+                if overlap_check['overlap']:
+                    errors.append(f"Entry {i}: {overlap_check['message']}")
+                    continue
+                
+                # Calculate hours
                 hours_worked = calculate_hours(work_date, time_in, time_out)
+                
+                # Handle lunch deduction
+                lunch_start = None
+                lunch_end = None
+                lunch_deduction = 0.0
+                
+                if had_lunch and lunch_start_str and lunch_end_str:
+                    lunch_start = parse_time(lunch_start_str)
+                    lunch_end = parse_time(lunch_end_str)
+                    
+                    if lunch_start and lunch_end:
+                        # Validate lunch duration (must be at least 30 minutes)
+                        duration_validation = validate_lunch_duration(lunch_start, lunch_end)
+                        if not duration_validation['valid']:
+                            errors.append(f"Entry {i}: {duration_validation['message']}")
+                            continue
+                        
+                        # Validate lunch timing (must be within 6 hours of start)
+                        lunch_validation = validate_lunch_timing(time_in, lunch_end)
+                        if not lunch_validation['valid']:
+                            errors.append(f"Entry {i}: {lunch_validation['message']}")
+                            continue
+                
+                # Validate lunch requirements
+                lunch_req_validation = validate_lunch_requirements(
+                    engineer, work_date, time_in, time_out, had_lunch, lunch_start, lunch_end
+                )
+                if not lunch_req_validation['valid']:
+                    errors.append(f"Entry {i}: {lunch_req_validation['message']}")
+                    continue
+                
+                # Calculate lunch deduction from this entry's lunch
+                if had_lunch and lunch_start and lunch_end:
+                    lunch_deduction = calculate_lunch_overlap(work_date, time_in, time_out, lunch_start, lunch_end)
+                
+                # Check cross-entry lunch (this will now check EXISTING entries in DB)
+                # This is called BEFORE adding the new entry, so it checks against previously saved entries
+                cross_entry_lunch = calculate_cross_entry_lunch(
+                    int(work_order_id), engineer, work_date, time_in, time_out, exclude_entry_id=None
+                )
+                lunch_deduction += cross_entry_lunch
+                
+                # Apply lunch deduction
+                if lunch_deduction > 0:
+                    hours_worked = max(0, hours_worked - lunch_deduction)
+                
+                # Handle change order
+                co_id = None
+                if change_order_id and change_order_id.strip():
+                    co_id = int(change_order_id)
+                    # Verify change order belongs to this work order
+                    change_order = ChangeOrder.query.get(co_id)
+                    if not change_order or change_order.work_order_id != int(work_order_id):
+                        errors.append(f"Entry {i}: Invalid change order")
+                        continue
+                
+                # Create time entry
                 new_entry = TimeEntry(
                     work_order_id=int(work_order_id),
+                    change_order_id=co_id,
                     engineer=engineer,
                     work_date=work_date,
                     time_in=time_in,
                     time_out=time_out,
                     hours_worked=hours_worked,
+                    lunch_deduction=lunch_deduction,
+                    lunch_start=lunch_start,
+                    lunch_end=lunch_end,
                     description=description
                 )
+                
                 db.session.add(new_entry)
-                entries_created += 1
-        db.session.commit()
-        if entries_created > 0:
-            return redirect(url_for('index'))
-        else:
-            return "No valid entries submitted", 400
-    else:
-        work_orders = WorkOrder.query.all()
-        # Get all users for the dropdown, ordered by full_name
-        users = User.query.order_by(User.full_name, User.username).all()
+                entries_added += 1
+                
+            except Exception as e:
+                errors.append(f"Entry {i}: {str(e)}")
+                continue
         
-        return render_template('timesheet_new.html', 
-                             work_orders=work_orders, 
-                             default_engineer=default_engineer,
-                             current_user_id=current_user_id,
-                             users=users)
+        # Commit all entries
+        if entries_added > 0:
+            db.session.commit()
+            
+            # Log the changes
+            for i in range(entries_added):
+                log_change(
+                    session.get('user_id'),
+                    "Created TimeEntry",
+                    "TimeEntry",
+                    0,
+                    f"Added time entry via bulk timesheet"
+                )
+            db.session.commit()
+            
+            flash(f"Successfully added {entries_added} time {'entry' if entries_added == 1 else 'entries'}!", "success")
+        
+        # Show errors if any
+        if errors:
+            for error in errors:
+                flash(error, "warning")
+        
+        if entries_added == 0 and not errors:
+            flash("No entries were added. Please fill out at least one complete entry.", "warning")
+        
+        return redirect(url_for('new_timesheet'))
+    
+    # GET request - show form
+    work_orders = WorkOrder.query.filter(
+        WorkOrder.status.notin_(['Closed', 'Complete'])
+    ).order_by(WorkOrder.rmj_job_number).all()
+    
+    users = User.query.order_by(User.full_name).all()
+    current_user_id = session.get('user_id')
+    
+    return render_template(
+        'timesheet_new.html',
+        work_orders=work_orders,
+        users=users,
+        current_user_id=current_user_id
+    )
 
 
 @app.route('/timesheet/select', methods=['GET', 'POST'])
@@ -3249,6 +4064,198 @@ def remove_time_entry_from_task(entry_id, task_id):
     # If not AJAX, use the standard redirect
     return redirect(url_for('task_time_entries', task_id=task.id))
 
+# =============================================================================
+# ADMIN WORK ORDER MANAGEMENT ROUTES
+# =============================================================================
+@app.route('/admin/work_order_management')
+@login_required
+@admin_required
+def admin_work_order_list():
+    """List all work orders with tracking status"""
+    # Default to 'Open' if no status filter is provided
+    status_filter = request.args.get('status', 'Open')
+    ready_to_bill_filter = request.args.get('ready_to_bill', '')
+    sort_by = request.args.get('sort_by', 'id')
+    order = request.args.get('order', 'desc')
+    
+    query = WorkOrder.query
+    
+    # Apply status filter (now defaults to 'Open')
+    if status_filter:
+        query = query.filter_by(status=status_filter)
+    
+    # Apply ready to bill filter
+    if ready_to_bill_filter == 'yes':
+        query = query.filter_by(ready_to_bill=True)
+    elif ready_to_bill_filter == 'no':
+        query = query.filter_by(ready_to_bill=False)
+    
+    # Apply sorting
+    valid_sort_columns = {
+        'id': WorkOrder.id,
+        'rmj_job_number': WorkOrder.rmj_job_number,
+        'priority': WorkOrder.priority,
+        'wo_received_date': WorkOrder.wo_received_date,
+        'estimated_hours': WorkOrder.estimated_hours
+    }
+    
+    sort_column = valid_sort_columns.get(sort_by, WorkOrder.id)
+    
+    if order == 'desc':
+        query = query.order_by(sort_column.desc())
+    else:
+        query = query.order_by(sort_column.asc())
+    
+    work_orders = query.all()
+    
+    return render_template('admin_work_order_list.html', 
+                         work_orders=work_orders,
+                         status_filter=status_filter,
+                         sort_by=sort_by,
+                         order=order)
+
+
+@app.route('/admin/work_order_management/<int:work_order_id>', methods=['GET', 'POST'])
+@login_required
+@admin_required
+def admin_work_order_management(work_order_id):
+    """Comprehensive work order tracking and management"""
+    work_order = WorkOrder.query.get_or_404(work_order_id)
+    
+    if request.method == 'POST':
+        # Update all tracking fields
+        work_order.wo_received_date = parse_date(request.form.get('wo_received_date'))
+        work_order.priority = request.form.get('priority')
+        
+        # Work Authorization
+        work_order.work_released = 'work_released' in request.form
+        work_order.estimate_needed = 'estimate_needed' in request.form
+        work_order.estimated_hours = float(request.form.get('estimated_hours') or 0)
+        work_order.estimate_amount = float(request.form.get('estimate_amount') or 0) if request.form.get('estimate_amount') else None
+        work_order.estimate_submitted_date = parse_date(request.form.get('estimate_submitted_date'))
+        work_order.estimate_approved = 'estimate_approved' in request.form
+        
+        # Purchase Order
+        work_order.pur_received_date = parse_date(request.form.get('pur_received_date'))
+        work_order.pur_number = request.form.get('pur_number')
+        
+        # Reporting
+        work_order.report_needed = 'report_needed' in request.form
+        work_order.report_review_by_beverly = request.form.get('report_review_by_beverly')
+        work_order.report_review_needed = 'report_review_needed' in request.form
+        work_order.report_approved_date = parse_date(request.form.get('report_approved_date'))
+        
+        # Billing & Completion
+        work_order.completion_notice_email_date = parse_date(request.form.get('completion_notice_email_date'))
+        work_order.ready_to_bill = 'ready_to_bill' in request.form
+        work_order.check_for_ot = 'check_for_ot' in request.form
+        work_order.time_adjustments = request.form.get('time_adjustments')
+        
+        # Change Orders
+        work_order.change_order_date = parse_date(request.form.get('change_order_date'))
+        work_order.co_submitted_date = parse_date(request.form.get('co_submitted_date'))
+        work_order.co_approval_received_date = parse_date(request.form.get('co_approval_received_date'))
+        
+        # Notes
+        work_order.notes = request.form.get('notes')
+        
+        db.session.commit()
+        
+        # Log the update
+        log_change(
+            session.get('user_id'),
+            "Updated Work Order Tracking",
+            "WorkOrder",
+            work_order.id,
+            f"Updated tracking information for {work_order.rmj_job_number}"
+        )
+        db.session.commit()
+        
+        flash('Work order tracking updated successfully!', 'success')
+        return redirect(url_for('admin_work_order_management', work_order_id=work_order.id))
+    
+    return render_template('admin_work_order_management.html', work_order=work_order)
+
+
+@app.route('/admin/export_work_order_tracking')
+@login_required
+@admin_required
+def admin_export_work_order_tracking():
+    """Export comprehensive work order tracking to Excel"""
+    work_orders = WorkOrder.query.all()
+    
+    data = []
+    for wo in work_orders:
+        data.append({
+            'WO#': wo.id,
+            'Job#': wo.rmj_job_number,
+            'Customer WO#': wo.customer_work_order_number,
+            'WO Received Date': wo.wo_received_date.strftime('%Y-%m-%d') if wo.wo_received_date else '',
+            'Priority': wo.priority,
+            'Description': wo.description,
+            'Location': wo.location,
+            'Requested By': wo.requested_by,
+            'Status': wo.status,
+            
+            'Work Released': 'Yes' if wo.work_released else 'No',
+            'Estimate Needed': 'Yes' if wo.estimate_needed else 'No',
+            'Estimate Hours': wo.estimated_hours,
+            'Estimate Amount': wo.estimate_amount,
+            'Estimate Submitted': wo.estimate_submitted_date.strftime('%Y-%m-%d') if wo.estimate_submitted_date else '',
+            'Estimate Approved': 'Yes' if wo.estimate_approved else 'No',
+            
+            'PUR Received Date': wo.pur_received_date.strftime('%Y-%m-%d') if wo.pur_received_date else '',
+            'PUR#': wo.pur_number,
+            
+            'Report Needed': 'Yes' if wo.report_needed else 'No',
+            'Report Review by Beverly': wo.report_review_by_beverly or '',
+            'Report Review Needed': 'Yes' if wo.report_review_needed else 'No',
+            'Report Approved Date': wo.report_approved_date.strftime('%Y-%m-%d') if wo.report_approved_date else '',
+            
+            'Completion Notice Date': wo.completion_notice_email_date.strftime('%Y-%m-%d') if wo.completion_notice_email_date else '',
+            'Ready to Bill': 'Yes' if wo.ready_to_bill else 'No',
+            'Check for OT': 'Yes' if wo.check_for_ot else 'No',
+            'Time Adjustments': wo.time_adjustments or '',
+            
+            'Change Order Date': wo.change_order_date.strftime('%Y-%m-%d') if wo.change_order_date else '',
+            'Number of Change Orders': len(wo.change_orders),
+            'CO Hours Logged': wo.change_order_hours_logged,
+            'CO Submitted Date': wo.co_submitted_date.strftime('%Y-%m-%d') if wo.co_submitted_date else '',
+            'CO Approval Date': wo.co_approval_received_date.strftime('%Y-%m-%d') if wo.co_approval_received_date else '',
+            
+            'Hours Completed': wo.total_hours_with_change_orders,
+            'Original Hours': wo.original_hours_logged,
+            'CO Hours': wo.change_order_hours_logged,
+            'Time Entries': len(wo.time_entries),
+            'Notes': wo.notes or '',
+        })
+    
+    df = pd.DataFrame(data)
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
+        df.to_excel(writer, index=False, sheet_name='Work Order Tracking')
+        
+        # Format the worksheet
+        workbook = writer.book
+        worksheet = writer.sheets['Work Order Tracking']
+        
+        # Set column widths
+        worksheet.set_column('A:C', 12)
+        worksheet.set_column('D:F', 15)
+        worksheet.set_column('G:H', 30)
+        worksheet.set_column('I:Z', 12)
+        worksheet.set_column('AA:AZ', 15)
+    
+    output.seek(0)
+    
+    return send_file(
+        output,
+        download_name=f"work_order_tracking_{datetime.now().strftime('%Y%m%d')}.xlsx",
+        as_attachment=True,
+        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    )
+
+
 
 # =============================================================================
 # GANTT CHART ROUTES
@@ -3335,6 +4342,31 @@ def project_gantt_data(project_id):
         "links": links
     })
 
+@app.route('/api/work_order/<int:work_order_id>/change_orders', methods=['GET'])
+@login_required
+def get_work_order_change_orders(work_order_id):
+    """API endpoint to get change orders for a specific work order"""
+    try:
+        work_order = WorkOrder.query.get_or_404(work_order_id)
+        
+        # Get all change orders for this work order
+        change_orders = ChangeOrder.query.filter_by(work_order_id=work_order_id).all()
+        
+        # Format the change orders for JSON response
+        result = []
+        for co in change_orders:
+            result.append({
+                'id': co.id,
+                'change_order_number': co.change_order_number,
+                'description': co.description,
+                'estimated_hours': float(co.estimated_hours) if co.estimated_hours else 0.0,
+                'status': co.status
+            })
+        
+        return jsonify(result)
+        
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
 
 @app.route('/api/projects/<int:project_id>/reorder_tasks', methods=['POST'])
 @login_required
